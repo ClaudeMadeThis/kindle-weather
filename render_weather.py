@@ -11,6 +11,7 @@ Weather comes from Open-Meteo (free, no API key).
 """
 import argparse
 import json
+import time
 import math
 import os
 import urllib.parse
@@ -143,8 +144,16 @@ def fetch(lat, lon):
         "precipitation_unit": "inch",
     }
     url = "https://api.open-meteo.com/v1/forecast?" + urllib.parse.urlencode(params)
-    with urllib.request.urlopen(url, timeout=20) as resp:
-        return json.load(resp)
+    req = urllib.request.Request(url, headers={"User-Agent": "kindle-weather-dashboard/1.0"})
+    last = None
+    for attempt in range(6):
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                return json.load(resp)
+        except Exception as e:  # 429 and network hiccups: wait and retry
+            last = e
+            time.sleep(10 * (attempt + 1))
+    raise last
 
 
 def demo_data():
