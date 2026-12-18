@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Render the weather section of a Kindle dashboard as a grayscale PNG.
 
-Size is 600x800 (Kindle 10th gen, portrait). The area under the weather
-box is left empty for the to-do list.
+Size is 600x800 (Kindle 10th gen, portrait). The area between the weather
+and the joke/word box is left empty for the to-do list.
 
 Weather comes from Open-Meteo (free, no API key).
 
@@ -18,6 +18,8 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from PIL import Image, ImageDraw, ImageFont
+
+import fun
 
 W, H = 600, 800
 BLACK, GRAY, WHITE = 0, 90, 255
@@ -153,6 +155,7 @@ def demo_data():
     rain = [5, 5, 5, 5, 5, 5, 10, 10, 15, 20, 20, 25,
             25, 25, 20, 20, 15, 15, 10, 10, 10, 10, 5, 5]
     return {
+        "timezone": "America/New_York",
         "current": {"temperature_2m": 31.4, "apparent_temperature": 24.8,
                     "weather_code": 2, "wind_speed_10m": 9.6},
         "hourly": {"time": [f"{today}T{h:02d}:00" for h in range(24)],
@@ -196,6 +199,52 @@ def hline(d, y, dotted=False):
         d.line([x, y, x + 2, y], fill=BLACK, width=1)
 
 
+def round15(dt):
+    """Round a datetime to the nearest 15 minutes."""
+    dt = dt.replace(second=0, microsecond=0)
+    return dt + timedelta(minutes=(round(dt.minute / 15) * 15) - dt.minute)
+
+
+def wrap(d, text, f, max_w):
+    lines, cur = [], ""
+    for word in text.split():
+        trial = (cur + " " + word).strip()
+        if d.textlength(trial, font=f) <= max_w or not cur:
+            cur = trial
+        else:
+            lines.append(cur)
+            cur = word
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+FUN_TOP = 676  # top of the joke / word box
+
+
+def draw_fun(d, now):
+    kind, item = fun.pick(now)
+    hline(d, FUN_TOP)
+    d.text((L + 14, FUN_TOP + 14), "JOKE" if kind == "joke" else "WORD",
+           font=font(13, "bold"), fill=GRAY, anchor="lm")
+    x, max_w = L + 14, R - L - 28
+    top, bottom = FUN_TOP + 28, B - 6
+    for size in range(18, 12, -1):
+        f, fi = font(size), font(size, "italic")
+        step = size + 4
+        if kind == "joke":
+            blocks = [(l, f) for l in wrap(d, item[0], f, max_w)]
+            blocks += [(l, fi) for l in wrap(d, item[1], fi, max_w)]
+        else:
+            word, pos, meaning = item
+            blocks = [(f"{word}  ({pos})", font(size + 3, "bold"))]
+            blocks += [(l, f) for l in wrap(d, meaning, f, max_w)]
+        if top + len(blocks) * step <= bottom + 2:
+            break
+    for i, (line, lf) in enumerate(blocks):
+        d.text((x, top + i * step), line, font=lf, fill=BLACK, anchor="la")
+
+
 def render(data, name, out):
     img = Image.new("L", (W, H), WHITE)
     d = ImageDraw.Draw(img)
@@ -207,6 +256,12 @@ def render(data, name, out):
     d.text((L + 14, T + 10), name, font=font(34, "bold"), fill=BLACK)
     day0 = datetime.strptime(daily["time"][0], "%Y-%m-%d")
     d.text((L + 14, T + 56), f"{day0:%A, %B} {day0.day}", font=font(18), fill=BLACK)
+    now = datetime.now(ZoneInfo(data.get("timezone", "America/New_York")))
+    stamp = round15(now)
+    d.text((R - 14, T + 22), "Updated", font=font(14, "italic"), fill=BLACK, anchor="rm")
+    d.text((R - 14, T + 52),
+           f"{stamp.hour % 12 or 12}:{stamp:%M}{'am' if stamp.hour < 12 else 'pm'}",
+           font=font(28, "bold"), fill=BLACK, anchor="rm")
     hline(d, 108)
 
     # current conditions (y 108-268)
@@ -266,7 +321,8 @@ def render(data, name, out):
             hline(d, top + 64, dotted=True)
     hline(d, 268 + 128)
 
-    img.save(out)  # to-do list will go in the empty area below y=396
+    draw_fun(d, now)
+    img.save(out)  # to-do list goes in the empty area between y=396 and y=676
     return out
 
 
