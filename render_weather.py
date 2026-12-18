@@ -12,6 +12,7 @@ Weather comes from Open-Meteo (free, no API key).
 import argparse
 import json
 import math
+import os
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta
@@ -199,6 +200,93 @@ def hline(d, y, dotted=False):
         d.line([x, y, x + 2, y], fill=BLACK, width=1)
 
 
+# ---------- to-do list (Todoist) ----------
+
+def fetch_todos(token):
+    """Active Todoist tasks as dicts: {text, due (YYYY-MM-DD or None), priority (1-4)}."""
+    req = urllib.request.Request(
+        "https://api.todoist.com/api/v1/tasks?limit=200",
+        headers={"Authorization": f"Bearer {token}"})
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        body = json.load(resp)
+    items = body.get("results", []) if isinstance(body, dict) else body
+    tasks = []
+    for t in items:
+        due = (t.get("due") or {}).get("date")
+        tasks.append({"text": t.get("content", ""),
+                      "due": due[:10] if due else None,
+                      "priority": t.get("priority", 1)})
+    # soonest due first (no date last), then higher priority (4 = urgent) first
+    tasks.sort(key=lambda t: (t["due"] is None, t["due"] or "", -t["priority"]))
+    return tasks
+
+
+def demo_todos():
+    today = datetime.now(ZoneInfo("America/New_York")).date()
+    tomorrow = today + timedelta(days=1)
+    return [
+        {"text": "Call the dentist", "due": (today - timedelta(days=1)).isoformat(), "priority": 4},
+        {"text": "Pick up dry cleaning", "due": today.isoformat(), "priority": 2},
+        {"text": "Take out the recycling", "due": today.isoformat(), "priority": 1},
+        {"text": "Buy birthday gift for Sam", "due": tomorrow.isoformat(), "priority": 3},
+        {"text": "Renew car registration", "due": (today + timedelta(days=4)).isoformat(), "priority": 1},
+        {"text": "Book flights", "due": None, "priority": 1},
+    ]
+
+
+def due_label(due, today):
+    if not due:
+        return ""
+    d = datetime.strptime(due, "%Y-%m-%d").date()
+    if d < today:
+        return "Overdue"
+    if d == today:
+        return "Today"
+    if d == today + timedelta(days=1):
+        return "Tomorrow"
+    return f"{d:%b} {d.day}"
+
+
+TODO_TOP, TODO_BOTTOM = 396, 676
+
+
+def draw_todos(d, tasks, today):
+    """Fills the space between the weather box and the joke/word box."""
+    d.text((L + 14, TODO_TOP + 24), "To-Do", font=font(22, "bold"), fill=BLACK, anchor="lm")
+    if tasks is None:
+        d.text((L + 14, TODO_TOP + 70), "Couldn't load tasks right now.",
+               font=font(17, "italic"), fill=GRAY, anchor="lm")
+        return
+    d.text((R - 14, TODO_TOP + 24), f"{len(tasks)} open", font=font(15, "italic"),
+           fill=BLACK, anchor="rm")
+    if not tasks:
+        d.text((L + 14, TODO_TOP + 70), "All clear. Nothing to do!",
+               font=font(18, "italic"), fill=BLACK, anchor="lm")
+        return
+    step, y0, rows = 30, TODO_TOP + 58, 7
+    shown = tasks if len(tasks) <= rows else tasks[:rows - 1]
+    for i, t in enumerate(shown):
+        y = y0 + i * step
+        d.rectangle([L + 16, y - 8, L + 32, y + 8], outline=BLACK, width=2)
+        label = due_label(t["due"], today)
+        lw = d.textlength(label, font=font(15, "italic")) + 12 if label else 0
+        text = t["text"]
+        f = fit(d, text, 19, R - 14 - (L + 44) - lw)
+        while d.textlength(text, font=f) > R - 14 - (L + 44) - lw and len(text) > 4:
+            text = text[:-2]
+            if d.textlength(text + "...", font=f) <= R - 14 - (L + 44) - lw:
+                text += "..."
+                break
+        bold = t["priority"] == 4
+        d.text((L + 44, y), text, font=font(f.size, "bold" if bold else "regular"),
+               fill=BLACK, anchor="lm")
+        if label:
+            d.text((R - 14, y), label, font=font(15, "italic"), fill=BLACK, anchor="rm")
+    if len(tasks) > rows:
+        d.text((L + 44, y0 + (rows - 1) * step), f"+ {len(tasks) - (rows - 1)} more",
+               font=font(16, "italic"), fill=BLACK, anchor="lm")
+
+
 def round15(dt):
     """Round a datetime to the nearest 15 minutes."""
     dt = dt.replace(second=0, microsecond=0)
@@ -245,7 +333,7 @@ def draw_fun(d, now):
         d.text((x, top + i * step), line, font=lf, fill=BLACK, anchor="la")
 
 
-def render(data, name, out):
+def render(data, name, out, todos=None):
     img = Image.new("L", (W, H), WHITE)
     d = ImageDraw.Draw(img)
     cur, daily = data["current"], data["daily"]
@@ -321,6 +409,7 @@ def render(data, name, out):
             hline(d, top + 64, dotted=True)
     hline(d, 268 + 128)
 
+    draw_todos(d, todos, now.date())
     draw_fun(d, now)
     img.save(out)  # to-do list goes in the empty area between y=396 and y=676
     return out
@@ -336,7 +425,16 @@ def main():
     p.add_argument("--demo", action="store_true", help="use sample data (no internet)")
     a = p.parse_args()
     data = demo_data() if a.demo else fetch(a.lat, a.lon)
-    print("Wrote", render(data, a.name, a.out))
+    if a.demo:
+        todos = demo_todos()
+    else:
+        token = os.environ.get("TODOIST_TOKEN")
+        try:
+            todos = fetch_todos(token) if token else None
+        except Exception as e:  # never let a Todoist hiccup break the weather image
+            print("Todoist error:", e)
+            todos = None
+    print("Wrote", render(data, a.name, a.out, todos))
 
 
 if __name__ == "__main__":
