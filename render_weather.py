@@ -1,0 +1,287 @@
+#!/usr/bin/env python3
+"""Render the weather section of a Kindle dashboard as a grayscale PNG.
+
+Size is 600x800 (Kindle 10th gen, portrait). The area under the weather
+box is left empty for the to-do list.
+
+Weather comes from Open-Meteo (free, no API key).
+
+  python3 render_weather.py --demo                       # sample data
+  python3 render_weather.py --lat 40.71 --lon -74.01 --name Home
+"""
+import argparse
+import json
+import math
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+from PIL import Image, ImageDraw, ImageFont
+
+W, H = 600, 800
+BLACK, GRAY, WHITE = 0, 90, 255
+L, R, T, B = 20, 580, 20, 780  # outer box
+
+FONTS = {
+    "regular": ["/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+                "/System/Library/Fonts/Supplemental/Arial.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"],
+    "bold": ["/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+             "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+             "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"],
+    "italic": ["/usr/share/fonts/truetype/liberation/LiberationSans-Italic.ttf",
+               "/System/Library/Fonts/Supplemental/Arial Italic.ttf",
+               "/usr/share/fonts/truetype/dejavu/DejaVuSans-Oblique.ttf"],
+}
+
+
+def font(size, style="regular"):
+    for path in FONTS[style]:
+        try:
+            return ImageFont.truetype(path, size)
+        except OSError:
+            continue
+    return ImageFont.load_default(size)
+
+
+def fit(d, text, size, max_w, style="regular"):
+    """Largest font (<= size) whose text fits in max_w pixels."""
+    while size > 10 and d.textlength(text, font=font(size, style)) > max_w:
+        size -= 1
+    return font(size, style)
+
+
+# ---------- icons (same set as before) ----------
+
+def describe(code):
+    if code == 0:
+        return "Clear", "clear"
+    if code in (1, 2):
+        return ("Mostly Clear" if code == 1 else "Partly Cloudy"), "partly"
+    if code == 3:
+        return "Overcast", "cloud"
+    if code in (45, 48):
+        return "Fog", "fog"
+    if code in (51, 53, 55, 56, 57):
+        return "Drizzle", "rain"
+    if code in (61, 63, 65, 66, 67, 80, 81, 82):
+        return "Rain", "rain"
+    if code in (71, 73, 75, 77, 85, 86):
+        return "Snow", "snow"
+    if code in (95, 96, 99):
+        return "Thunderstorm", "storm"
+    return "Unknown", "cloud"
+
+
+def cloud(d, cx, cy, s, fill):
+    d.ellipse([cx - 0.47 * s, cy - 0.17 * s, cx - 0.03 * s, cy + 0.27 * s], fill=fill)
+    d.ellipse([cx - 0.30 * s, cy - 0.40 * s, cx + 0.30 * s, cy + 0.20 * s], fill=fill)
+    d.ellipse([cx + 0.05 * s, cy - 0.20 * s, cx + 0.47 * s, cy + 0.27 * s], fill=fill)
+    d.rectangle([cx - 0.25 * s, cy + 0.05 * s, cx + 0.25 * s, cy + 0.27 * s], fill=fill)
+
+
+def sun(d, cx, cy, r, width):
+    d.ellipse([cx - r, cy - r, cx + r, cy + r], outline=BLACK, width=width)
+    for i in range(8):
+        a = math.radians(i * 45)
+        d.line([cx + math.cos(a) * r * 1.35, cy + math.sin(a) * r * 1.35,
+                cx + math.cos(a) * r * 1.8, cy + math.sin(a) * r * 1.8],
+               fill=BLACK, width=width)
+
+
+def icon(d, kind, cx, cy, s):
+    w = max(2, int(s / 22))
+    if kind == "clear":
+        sun(d, cx, cy, s * 0.22, w)
+    elif kind == "partly":
+        sun(d, cx - s * 0.18, cy - s * 0.18, s * 0.16, w)
+        cloud(d, cx + s * 0.06, cy + s * 0.1, s * 1.12, WHITE)
+        cloud(d, cx + s * 0.06, cy + s * 0.1, s, BLACK)
+    elif kind == "cloud":
+        cloud(d, cx, cy, s, BLACK)
+    elif kind == "fog":
+        for i in range(4):
+            y = cy - s * 0.25 + i * s * 0.17
+            d.line([cx - s * 0.4, y, cx + s * 0.4, y], fill=BLACK, width=w + 1)
+    elif kind in ("rain", "storm"):
+        cloud(d, cx, cy - s * 0.15, s, BLACK)
+        if kind == "storm":
+            bolt = [(cx + 0.04 * s, cy + 0.08 * s), (cx - 0.1 * s, cy + 0.32 * s),
+                    (cx, cy + 0.32 * s), (cx - 0.08 * s, cy + 0.5 * s),
+                    (cx + 0.14 * s, cy + 0.24 * s), (cx + 0.04 * s, cy + 0.24 * s)]
+            d.polygon(bolt, fill=BLACK, outline=WHITE)
+        else:
+            for dx in (-0.25, 0.0, 0.25):
+                x = cx + dx * s
+                d.line([x + 0.05 * s, cy + 0.2 * s, x - 0.05 * s, cy + 0.42 * s],
+                       fill=BLACK, width=w + 1)
+    elif kind == "snow":
+        cloud(d, cx, cy - s * 0.15, s, BLACK)
+        for dx in (-0.25, 0.0, 0.25):
+            x, y, r = cx + dx * s, cy + 0.34 * s, s * 0.05
+            d.ellipse([x - r, y - r, x + r, y + r], fill=BLACK)
+
+
+# ---------- data ----------
+
+SLOTS = [("7am - 10am", 7, 10), ("11am - 2pm", 11, 14),
+         ("3pm - 6pm", 15, 18), ("7pm - 10pm", 19, 22)]  # [start, end) hours
+
+
+def fetch(lat, lon):
+    params = {
+        "latitude": lat, "longitude": lon, "timezone": "auto", "forecast_days": 2,
+        "current": "temperature_2m,apparent_temperature,weather_code,wind_speed_10m",
+        "hourly": "temperature_2m,precipitation_probability",
+        "daily": "weather_code,temperature_2m_max,temperature_2m_min,"
+                 "precipitation_probability_max,precipitation_sum,sunrise,sunset",
+        "temperature_unit": "fahrenheit", "wind_speed_unit": "mph",
+        "precipitation_unit": "inch",
+    }
+    url = "https://api.open-meteo.com/v1/forecast?" + urllib.parse.urlencode(params)
+    with urllib.request.urlopen(url, timeout=20) as resp:
+        return json.load(resp)
+
+
+def demo_data():
+    now = datetime.now(ZoneInfo("America/New_York")).date()
+    today = now.isoformat()
+    tomorrow = (now + timedelta(days=1)).isoformat()
+    temps = [24, 23, 23, 22, 22, 23, 25, 28, 31, 33, 35, 37,
+             38, 38, 37, 35, 33, 31, 29, 28, 27, 26, 25, 24]
+    rain = [5, 5, 5, 5, 5, 5, 10, 10, 15, 20, 20, 25,
+            25, 25, 20, 20, 15, 15, 10, 10, 10, 10, 5, 5]
+    return {
+        "current": {"temperature_2m": 31.4, "apparent_temperature": 24.8,
+                    "weather_code": 2, "wind_speed_10m": 9.6},
+        "hourly": {"time": [f"{today}T{h:02d}:00" for h in range(24)],
+                   "temperature_2m": temps, "precipitation_probability": rain},
+        "daily": {"time": [today, tomorrow],
+                  "weather_code": [2, 61],
+                  "temperature_2m_max": [38, 41], "temperature_2m_min": [22, 28],
+                  "precipitation_probability_max": [25, 70],
+                  "precipitation_sum": [0.1, 0.4],
+                  "sunrise": [f"{today}T07:12", f"{tomorrow}T07:13"],
+                  "sunset": [f"{today}T16:31", f"{tomorrow}T16:32"]},
+    }
+
+
+def slot_values(data):
+    day = data["daily"]["time"][0]
+    hourly = data["hourly"]
+    out = []
+    for label, start, end in SLOTS:
+        idx = [i for i, t in enumerate(hourly["time"])
+               if t.startswith(day) and start <= int(t[11:13]) < end]
+        temp = round(sum(hourly["temperature_2m"][i] for i in idx) / len(idx))
+        rain = max(hourly["precipitation_probability"][i] for i in idx)
+        out.append((label, temp, rain))
+    return out
+
+
+# ---------- drawing ----------
+
+def clock(iso):
+    dt = datetime.fromisoformat(iso)
+    return f"{dt.hour % 12 or 12}:{dt:%M}{'am' if dt.hour < 12 else 'pm'}"
+
+
+
+def hline(d, y, dotted=False):
+    if not dotted:
+        d.line([L, y, R, y], fill=BLACK, width=2)
+        return
+    for x in range(L + 2, R, 6):
+        d.line([x, y, x + 2, y], fill=BLACK, width=1)
+
+
+def render(data, name, out):
+    img = Image.new("L", (W, H), WHITE)
+    d = ImageDraw.Draw(img)
+    cur, daily = data["current"], data["daily"]
+
+    d.rectangle([L, T, R, B], outline=BLACK, width=2)
+
+    # header
+    d.text((L + 14, T + 10), name, font=font(34, "bold"), fill=BLACK)
+    day0 = datetime.strptime(daily["time"][0], "%Y-%m-%d")
+    d.text((L + 14, T + 56), f"{day0:%A, %B} {day0.day}", font=font(18), fill=BLACK)
+    hline(d, 108)
+
+    # current conditions (y 108-268)
+    label, kind = describe(cur["weather_code"])
+    icon(d, kind, 90, 192, 108)
+    mid = 258  # centre of the temperature / condition column
+    d.text((mid, 154), f"{round(cur['temperature_2m'])}\u00b0", font=font(60, "bold"),
+           fill=BLACK, anchor="mm")
+    d.text((mid, 205), label, font=font(21, "bold"), fill=BLACK, anchor="mm")
+    feels = f"Feels {round(cur['apparent_temperature'])}\u00b0 / Wind {round(cur['wind_speed_10m'])} MPH"
+    d.text((mid, 236), feels, font=fit(d, feels, 16, 168, "italic"), fill=BLACK, anchor="mm")
+
+    # time slots as aligned columns: label  temp / rain% rain
+    slots = slot_values(data)
+    x0, avail = 350, R - 14 - 350
+    gaps = (14, 8, 8, 6)  # label>temp, temp>slash, slash>rain, rain>word
+    for size in range(16, 11, -1):
+        sf = font(size)
+        tl = lambda s: d.textlength(s, font=sf)
+        lw = max(tl(lab) for lab, _, _ in slots)
+        tw = max(tl(f"{t}\u00b0") for _, t, _ in slots)
+        rw = max(tl(f"{r}%") for _, _, r in slots)
+        total = lw + tw + tl("/") + rw + tl("rain") + sum(gaps)
+        if total <= avail:
+            break
+    x_temp_r = x0 + lw + gaps[0] + tw                    # temps right-aligned here
+    x_slash = x_temp_r + gaps[1]
+    x_rain_r = x_slash + tl("/") + gaps[2] + rw          # rain % right-aligned here
+    x_word = x_rain_r + gaps[3]
+    for i, (lab, t, r) in enumerate(slots):
+        y = 143 + i * 30
+        d.text((x0, y), lab, font=sf, fill=BLACK, anchor="lm")
+        d.text((x_temp_r, y), f"{t}\u00b0", font=sf, fill=BLACK, anchor="rm")
+        d.text((x_slash, y), "/", font=sf, fill=BLACK, anchor="lm")
+        d.text((x_rain_r, y), f"{r}%", font=sf, fill=BLACK, anchor="rm")
+        d.text((x_word, y), "rain", font=sf, fill=BLACK, anchor="lm")
+    hline(d, 268)
+
+    # Today / Tomorrow rows
+    for i, dname in enumerate(("Today", "Tomorrow")):
+        top = 268 + i * 64
+        cy = top + 32
+        _, k = describe(daily["weather_code"][i])
+        d.text((105, cy - 9), dname, font=font(22, "bold"), fill=BLACK, anchor="mm")
+        sun_txt = f"Rise {clock(daily['sunrise'][i])} / Set {clock(daily['sunset'][i])}"
+        d.text((105, cy + 15), sun_txt, font=fit(d, sun_txt, 15, 160, "italic"),
+               fill=BLACK, anchor="mm")
+        icon(d, k, 235, cy, 50)
+        hi, lo = round(daily["temperature_2m_max"][i]), round(daily["temperature_2m_min"][i])
+        d.text((345, cy), f"{hi}\u00b0 / {lo}\u00b0", font=font(22, "bold"), fill=BLACK,
+               anchor="mm")
+        rain_txt = (f"{daily['precipitation_probability_max'][i]}% rain / "
+                    f"{daily['precipitation_sum'][i]:.1f} in")
+        d.text((R - 20, cy), rain_txt, font=fit(d, rain_txt, 18, 150),
+               fill=BLACK, anchor="rm")
+        if i == 0:
+            hline(d, top + 64, dotted=True)
+    hline(d, 268 + 128)
+
+    img.save(out)  # to-do list will go in the empty area below y=396
+    return out
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--lat", type=float, default=40.71)
+    p.add_argument("--lon", type=float, default=-74.01)
+    p.add_argument("--name", default="Home")
+    p.add_argument("--out", default="weather.png")
+    p.add_argument("--demo", action="store_true", help="use sample data (no internet)")
+    a = p.parse_args()
+    data = demo_data() if a.demo else fetch(a.lat, a.lon)
+    print("Wrote", render(data, a.name, a.out))
+
+
+if __name__ == "__main__":
+    main()
