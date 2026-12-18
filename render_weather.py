@@ -279,16 +279,15 @@ def draw_todos(d, tasks, today):
         d.rectangle([L + 16, y - 8, L + 32, y + 8], outline=BLACK, width=2)
         label = due_label(t["due"], today)
         lw = d.textlength(label, font=font(15, "italic")) + 12 if label else 0
-        text = t["text"]
-        f = fit(d, text, 19, R - 14 - (L + 44) - lw)
-        while d.textlength(text, font=f) > R - 14 - (L + 44) - lw and len(text) > 4:
-            text = text[:-2]
-            if d.textlength(text + "...", font=f) <= R - 14 - (L + 44) - lw:
-                text += "..."
-                break
         bold = t["priority"] == 4
-        d.text((L + 44, y), text, font=font(f.size, "bold" if bold else "regular"),
-               fill=BLACK, anchor="lm")
+        f = font(18, "bold" if bold else "regular")  # same size for every task
+        avail = R - 14 - (L + 44) - lw
+        text = t["text"]
+        if d.textlength(text, font=f) > avail:
+            while len(text) > 1 and d.textlength(text + "...", font=f) > avail:
+                text = text[:-1]
+            text = text.rstrip() + "..."
+        d.text((L + 44, y), text, font=f, fill=BLACK, anchor="lm")
         if label:
             d.text((R - 14, y), label, font=font(15, "italic"), fill=BLACK, anchor="rm")
     if len(tasks) > rows:
