@@ -1,4 +1,4 @@
-name: Update weather
+name: Weather
 
 on:
   schedule:
@@ -24,7 +24,9 @@ jobs:
           python-version: "3.12"
       - run: pip install pillow
       - run: sudo apt-get update && sudo apt-get install -y fonts-liberation
-      - run: |
+      - env:
+          TODOIST_TOKEN: ${{ secrets.TODOIST_TOKEN }}
+        run: |
           mkdir site
           python render_weather.py --lat 39.98 --lon -75.14 --name Home --out site/weather.png
       - uses: actions/upload-pages-artifact@v3
