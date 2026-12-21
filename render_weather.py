@@ -14,6 +14,7 @@ import json
 import time
 import math
 import os
+import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -317,97 +318,201 @@ def wrap(d, text, f, max_w):
     return lines
 
 
-# ---------- top 3 headlines (New York Times RSS) ----------
+# ---------- headlines (New York Times RSS): a morning and an evening edition ----------
+# Each edition is 3 stories (the top one from 3 different topics). It is pulled at the first
+# refresh after its time and then stays on screen until the next edition is due.
 
-NEWS_URL = "https://rss.nytimes.com/services/xml/rss/nyt/HomePage.xml"
+RSS = "https://rss.nytimes.com/services/xml/rss/nyt/"
+EDITIONS = {
+    "morning": [("Politics", [RSS + "Politics.xml"]),
+                ("Tech", [RSS + "Technology.xml"]),
+                # NYT's own Sports.xml is empty these days; its sports news lives in The Athletic's feed
+                ("Sports", ["https://www.nytimes.com/athletic/rss/news/", RSS + "Sports.xml"])],
+    "evening": [("Food", [RSS + "DiningandWine.xml"]),
+                ("Most Popular", [RSS + "MostViewed.xml"]),
+                ("Book Review", [RSS + "Books/Review.xml"])],
+}
+EDITION_TIMES = {"morning": (6, 45), "evening": (20, 0)}  # New York time
+STATE_URL = "https://claudemadethis.github.io/kindle-weather/headlines.json"
 NEWS_FONT, NEWS_STEP, NEWS_GAP = 16, 18, 5
+UA = {"User-Agent": "kindle-weather-dashboard/1.0"}
 
 
-def parse_news(xml_bytes, n=3):
-    """First n <item>s of an RSS feed as [{title, url}] (tracking part of the link removed)."""
+def fmt_time(dt):
+    return f"{dt.hour % 12 or 12}:{dt:%M}{'am' if dt.hour < 12 else 'pm'}"
+
+
+def current_edition(now):
+    """(name, pull time) of the most recent edition that is due, in New York time."""
+    def at(day, hm):
+        return datetime(day.year, day.month, day.day, hm[0], hm[1], tzinfo=now.tzinfo)
+    today = now.date()
+    if now >= at(today, EDITION_TIMES["evening"]):
+        return "evening", at(today, EDITION_TIMES["evening"])
+    if now >= at(today, EDITION_TIMES["morning"]):
+        return "morning", at(today, EDITION_TIMES["morning"])
+    return "evening", at(today - timedelta(days=1), EDITION_TIMES["evening"])
+
+
+def parse_feed(xml_bytes):
+    """The first story of an RSS feed as {title, url} (tracking part of the link removed)."""
     root = ET.fromstring(xml_bytes)
-    items = []
     for it in root.iter("item"):
         title = (it.findtext("title") or "").strip()
         link = (it.findtext("link") or "").strip().split("?")[0]
         if title:
-            items.append({"title": title, "url": link})
-        if len(items) == n:
-            break
-    if not items:
-        raise ValueError("feed has no stories")
-    return items
+            return {"title": title, "url": link}
+    raise ValueError("feed has no stories")
 
 
-def fetch_news(n=3):
-    req = urllib.request.Request(NEWS_URL, headers={"User-Agent": "kindle-weather-dashboard/1.0"})
+def fetch_story(urls):
+    """First story from the first feed in `urls` that works."""
     last = None
-    for attempt in range(3):
-        try:
-            with urllib.request.urlopen(req, timeout=20) as resp:
-                return parse_news(resp.read(), n)
-        except Exception as e:
-            last = e
-            time.sleep(5 * (attempt + 1))
+    for url in urls:
+        for attempt in range(3):
+            try:
+                with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=20) as resp:
+                    return parse_feed(resp.read())
+            except ValueError as e:      # an empty feed will not fix itself in 10 seconds
+                last = e
+                break
+            except Exception as e:
+                last = e
+                time.sleep(3 * (attempt + 1))
     raise last
 
 
-def demo_news():
-    return [
-        {"title": "Sample headline one: a short one", "url": "https://example.com/1"},
-        {"title": "Sample headline two is a medium-length story title that needs a second line",
-         "url": "https://example.com/2"},
-        {"title": "Sample headline three is deliberately far too long so that it has to be cut off "
-                  "with dots after two lines of text because nobody has room for all of this",
-         "url": "https://example.com/3"},
-    ]
+def load_state(url):
+    """The headlines.json published by the previous run (that is how editions stay put).
+    None on the very first run or if the site can't be reached."""
+    for attempt in range(3):
+        try:
+            req = urllib.request.Request(f"{url}?cb={int(time.time())}", headers=UA)  # skip CDN cache
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                state = json.load(resp)
+            return state if isinstance(state, dict) else None
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return None
+        except Exception:
+            pass
+        time.sleep(3)
+    return None
+
+
+def get_news(now, state):
+    """The current edition: reuse what was already pulled for it, fetch only what is missing."""
+    name, boundary = current_edition(now)
+    eid = f"{boundary:%Y-%m-%d}-{name}"
+    same = state if state and state.get("edition_id") == eid else None
+    old = {a.get("section"): a for a in (same or {}).get("articles", [])}
+    articles, fetched = [], 0
+    for label, urls in EDITIONS[name]:
+        keep = old.get(label)
+        if keep and keep.get("title"):
+            articles.append(keep)
+            continue
+        try:
+            articles.append({"section": label, **fetch_story(urls)})
+            fetched += 1
+        except Exception as e:
+            print(f"News error ({label}):", e)
+            articles.append({"section": label, "title": None, "url": None})
+    if same is None and fetched == 0 and state and state.get("articles"):
+        return state   # nothing new came through: keep showing the last edition, try again next run
+    pulled = (same or {}).get("pulled") or now.isoformat()
+    return {"edition_id": eid, "edition": name, "pulled": pulled, "articles": articles}
+
+
+def demo_news(now):
+    arts = [("Politics", "Sample politics headline: a short one"),
+            ("Tech", "Sample tech headline is a medium-length story title that needs a second line"),
+            ("Sports", "Sample sports headline is deliberately far too long so that it has to be cut off "
+                       "with dots after two lines of text because nobody has room for all of this")]
+    return {"edition_id": "demo", "edition": "morning", "pulled": now.isoformat(),
+            "articles": [{"section": s, "title": t, "url": f"https://example.com/{i}"}
+                         for i, (s, t) in enumerate(arts, 1)]}
 
 
 def write_headlines(news, path, now):
     """Plain-text copy of the same stories, for texting (published next to the image)."""
-    stamp = f"{now:%a %b} {now.day}, {now.hour % 12 or 12}:{now:%M}{'am' if now.hour < 12 else 'pm'} ET"
-    if not news:
-        text = f"Top New York Times stories are unavailable right now ({stamp}).\n"
+    arts = [a for a in (news or {}).get("articles", []) if a.get("title")]
+    if not arts:
+        text = "Top New York Times stories are unavailable right now.\n"
     else:
-        lines = [f"Top {len(news)} New York Times stories (updated {stamp})", ""]
-        for i, s in enumerate(news, 1):
-            lines += [f"{i}. {s['title']}", f"   {s['url']}"]
+        pulled = datetime.fromisoformat(news["pulled"]).astimezone(now.tzinfo)
+        lines = [f"{news['edition'].capitalize()} edition: {len(arts)} New York Times stories "
+                 f"(pulled {pulled:%a %b} {pulled.day}, {fmt_time(pulled)} ET)", ""]
+        for i, a in enumerate(arts, 1):
+            lines += [f"{i}. {a['section']}: {a['title']}", f"   {a['url']}"]
         text = "\n".join(lines) + "\n"
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(text)
 
 
+def wrap_labeled(d, label, title, f, fb, max_w):
+    """Break "Label: title" into at most 2 lines, label in bold. A line is a list of (word, font)."""
+    space = d.textlength(" ", font=f)
+
+    def width(ws):
+        return sum(d.textlength(w, font=wf) for w, wf in ws) + space * (len(ws) - 1)
+
+    words = [(w, fb) for w in (label + ":").split()] + [(w, f) for w in title.split()]
+    lines, cur = [], []
+    for w, wf in words:
+        if cur and width(cur + [(w, wf)]) > max_w:
+            lines.append(cur)
+            cur = []
+        cur.append((w, wf))
+    if cur:
+        lines.append(cur)
+    if len(lines) > 2:
+        last = lines[1]
+        while True:
+            w, wf = last[-1]
+            trial = last[:-1] + [(w + "...", wf)]
+            if width(trial) <= max_w or (len(last) == 1 and len(w) <= 1):
+                break
+            last = last[:-1] if len(last) > 1 else [(w[:-1], wf)]
+        lines = [lines[0], trial]
+    return lines
+
+
 def news_layout(d, news):
-    """Wrap each headline to at most 2 lines. Returns (blocks, height); blocks is a list of lines."""
-    f = font(NEWS_FONT)
+    """Returns (blocks, height). blocks is one list of lines per story, or None if nothing loaded."""
+    arts = (news or {}).get("articles") or []
+    if not any(a.get("title") for a in arts):
+        return None, 28 + NEWS_STEP + NEWS_GAP + 6
+    f, fb = font(NEWS_FONT), font(NEWS_FONT, "bold")
     max_w = R - 14 - (L + 36)
-    if not news:
-        return None, 28 + NEWS_STEP + NEWS_GAP
-    blocks = []
-    for s in news:
-        lines = wrap(d, s["title"], f, max_w)
-        if len(lines) > 2:
-            lines = lines[:2]
-            while len(lines[1]) > 1 and d.textlength(lines[1] + "...", font=f) > max_w:
-                lines[1] = lines[1][:-1]
-            lines[1] = lines[1].rstrip() + "..."
-        blocks.append(lines)
+    blocks = [wrap_labeled(d, a["section"], a.get("title") or "Couldn't load this one.", f, fb, max_w)
+              for a in arts]
     return blocks, 28 + sum(len(b) * NEWS_STEP + NEWS_GAP for b in blocks) + 6
 
 
-def draw_news(d, blocks, top):
+def draw_news(d, blocks, top, news, now):
     hline(d, top)
-    d.text((L + 14, top + 14), "TOP STORIES  \u00b7  NYT", font=font(13, "bold"), fill=GRAY, anchor="lm")
+    edition = (news or {}).get("edition")
+    head = "TOP STORIES  \u00b7  NYT" + (f"  \u00b7  {edition.upper()} EDITION" if edition else "")
+    d.text((L + 14, top + 14), head, font=font(13, "bold"), fill=GRAY, anchor="lm")
     if blocks is None:
         d.text((L + 14, top + 28), "Couldn't load headlines right now.",
                font=font(NEWS_FONT, "italic"), fill=BLACK, anchor="la")
         return
+    pulled = datetime.fromisoformat(news["pulled"]).astimezone(now.tzinfo)
+    day = "" if pulled.date() == now.date() else f"{pulled:%a} "
+    d.text((R - 14, top + 14), f"pulled {day}{fmt_time(pulled)}", font=font(13, "italic"),
+           fill=GRAY, anchor="rm")
     f, fb = font(NEWS_FONT), font(NEWS_FONT, "bold")
+    space = d.textlength(" ", font=f)
     y = top + 28
     for i, lines in enumerate(blocks, 1):
         d.text((L + 14, y), f"{i}.", font=fb, fill=BLACK, anchor="la")
         for j, line in enumerate(lines):
-            d.text((L + 36, y + j * NEWS_STEP), line, font=f, fill=BLACK, anchor="la")
+            x = L + 36
+            for w, wf in line:
+                d.text((x, y + j * NEWS_STEP), w, font=wf, fill=BLACK, anchor="la")
+                x += d.textlength(w, font=wf) + space
         y += len(lines) * NEWS_STEP + NEWS_GAP
 
 
@@ -517,7 +622,7 @@ def render(data, name, out, todos=None, news=None):
     blocks, news_h = news_layout(d, news)
     news_top = FUN_TOP - news_h
     draw_todos(d, todos, now.date(), news_top)
-    draw_news(d, blocks, news_top)
+    draw_news(d, blocks, news_top, news, now)
     draw_fun(d, now)
     img.save(out)
     return out
@@ -531,10 +636,12 @@ def main():
     p.add_argument("--name", default="Home")
     p.add_argument("--out", default="weather.png")
     p.add_argument("--demo", action="store_true", help="use sample data (no internet)")
+    p.add_argument("--state-url", default=STATE_URL, help="where last run's headlines.json is published")
     a = p.parse_args()
     data = demo_data() if a.demo else fetch(a.lat, a.lon)
+    now = datetime.now(ZoneInfo(data.get("timezone", "America/New_York")))
     if a.demo:
-        todos, news = demo_todos(), demo_news()
+        todos, news = demo_todos(), demo_news(now)
     else:
         token = os.environ.get("TODOIST_TOKEN")
         try:
@@ -542,14 +649,18 @@ def main():
         except Exception as e:  # never let a Todoist hiccup break the weather image
             print("Todoist error:", e)
             todos = None
+        state = load_state(a.state_url)
         try:
-            news = fetch_news()
-        except Exception as e:  # nor a news hiccup
+            news = get_news(now, state)
+        except Exception as e:  # nor a news hiccup: keep whatever was published last time
             print("News error:", e)
-            news = None
+            news = state
     print("Wrote", render(data, a.name, a.out, todos, news))
-    now = datetime.now(ZoneInfo(data.get("timezone", "America/New_York")))
-    write_headlines(news, os.path.join(os.path.dirname(os.path.abspath(a.out)), "headlines.txt"), now)
+    out_dir = os.path.dirname(os.path.abspath(a.out))
+    write_headlines(news, os.path.join(out_dir, "headlines.txt"), now)
+    if news:
+        with open(os.path.join(out_dir, "headlines.json"), "w", encoding="utf-8") as fh:
+            json.dump(news, fh, ensure_ascii=False, indent=1)
 
 
 if __name__ == "__main__":
