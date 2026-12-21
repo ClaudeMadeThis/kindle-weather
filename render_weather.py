@@ -16,6 +16,7 @@ import math
 import os
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -256,11 +257,11 @@ def due_label(due, today):
     return f"{d:%b} {d.day}"
 
 
-TODO_TOP, TODO_BOTTOM = 396, 676
+TODO_TOP = 396
 
 
-def draw_todos(d, tasks, today):
-    """Fills the space between the weather box and the joke/word box."""
+def draw_todos(d, tasks, today, bottom):
+    """Fills the space between the weather box and the headlines box (which starts at `bottom`)."""
     d.text((L + 14, TODO_TOP + 24), "To-Do", font=font(22, "bold"), fill=BLACK, anchor="lm")
     if tasks is None:
         d.text((L + 14, TODO_TOP + 70), "Couldn't load tasks right now.",
@@ -272,7 +273,8 @@ def draw_todos(d, tasks, today):
         d.text((L + 14, TODO_TOP + 70), "All clear. Nothing to do!",
                font=font(18, "italic"), fill=BLACK, anchor="lm")
         return
-    step, y0, rows = 30, TODO_TOP + 58, 7
+    step, y0 = 28, TODO_TOP + 50
+    rows = max(3, (bottom - 13 - y0) // step + 1)  # as many rows as the space allows
     shown = tasks if len(tasks) <= rows else tasks[:rows - 1]
     for i, t in enumerate(shown):
         y = y0 + i * step
@@ -315,7 +317,101 @@ def wrap(d, text, f, max_w):
     return lines
 
 
-FUN_TOP = 676  # top of the joke / word box
+# ---------- top 3 headlines (New York Times RSS) ----------
+
+NEWS_URL = "https://rss.nytimes.com/services/xml/rss/nyt/HomePage.xml"
+NEWS_FONT, NEWS_STEP, NEWS_GAP = 16, 18, 5
+
+
+def parse_news(xml_bytes, n=3):
+    """First n <item>s of an RSS feed as [{title, url}] (tracking part of the link removed)."""
+    root = ET.fromstring(xml_bytes)
+    items = []
+    for it in root.iter("item"):
+        title = (it.findtext("title") or "").strip()
+        link = (it.findtext("link") or "").strip().split("?")[0]
+        if title:
+            items.append({"title": title, "url": link})
+        if len(items) == n:
+            break
+    if not items:
+        raise ValueError("feed has no stories")
+    return items
+
+
+def fetch_news(n=3):
+    req = urllib.request.Request(NEWS_URL, headers={"User-Agent": "kindle-weather-dashboard/1.0"})
+    last = None
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                return parse_news(resp.read(), n)
+        except Exception as e:
+            last = e
+            time.sleep(5 * (attempt + 1))
+    raise last
+
+
+def demo_news():
+    return [
+        {"title": "Sample headline one: a short one", "url": "https://example.com/1"},
+        {"title": "Sample headline two is a medium-length story title that needs a second line",
+         "url": "https://example.com/2"},
+        {"title": "Sample headline three is deliberately far too long so that it has to be cut off "
+                  "with dots after two lines of text because nobody has room for all of this",
+         "url": "https://example.com/3"},
+    ]
+
+
+def write_headlines(news, path, now):
+    """Plain-text copy of the same stories, for texting (published next to the image)."""
+    stamp = f"{now:%a %b} {now.day}, {now.hour % 12 or 12}:{now:%M}{'am' if now.hour < 12 else 'pm'} ET"
+    if not news:
+        text = f"Top New York Times stories are unavailable right now ({stamp}).\n"
+    else:
+        lines = [f"Top {len(news)} New York Times stories (updated {stamp})", ""]
+        for i, s in enumerate(news, 1):
+            lines += [f"{i}. {s['title']}", f"   {s['url']}"]
+        text = "\n".join(lines) + "\n"
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(text)
+
+
+def news_layout(d, news):
+    """Wrap each headline to at most 2 lines. Returns (blocks, height); blocks is a list of lines."""
+    f = font(NEWS_FONT)
+    max_w = R - 14 - (L + 36)
+    if not news:
+        return None, 28 + NEWS_STEP + NEWS_GAP
+    blocks = []
+    for s in news:
+        lines = wrap(d, s["title"], f, max_w)
+        if len(lines) > 2:
+            lines = lines[:2]
+            while len(lines[1]) > 1 and d.textlength(lines[1] + "...", font=f) > max_w:
+                lines[1] = lines[1][:-1]
+            lines[1] = lines[1].rstrip() + "..."
+        blocks.append(lines)
+    return blocks, 28 + sum(len(b) * NEWS_STEP + NEWS_GAP for b in blocks) + 6
+
+
+def draw_news(d, blocks, top):
+    hline(d, top)
+    d.text((L + 14, top + 14), "TOP STORIES  \u00b7  NYT", font=font(13, "bold"), fill=GRAY, anchor="lm")
+    if blocks is None:
+        d.text((L + 14, top + 28), "Couldn't load headlines right now.",
+               font=font(NEWS_FONT, "italic"), fill=BLACK, anchor="la")
+        return
+    f, fb = font(NEWS_FONT), font(NEWS_FONT, "bold")
+    y = top + 28
+    for i, lines in enumerate(blocks, 1):
+        d.text((L + 14, y), f"{i}.", font=fb, fill=BLACK, anchor="la")
+        for j, line in enumerate(lines):
+            d.text((L + 36, y + j * NEWS_STEP), line, font=f, fill=BLACK, anchor="la")
+        y += len(lines) * NEWS_STEP + NEWS_GAP
+
+
+FUN_TOP = 700  # top of the joke / word box (every joke and word fits in 2 lines)
 
 
 def draw_fun(d, now):
@@ -341,7 +437,7 @@ def draw_fun(d, now):
         d.text((x, top + i * step), line, font=lf, fill=BLACK, anchor="la")
 
 
-def render(data, name, out, todos=None):
+def render(data, name, out, todos=None, news=None):
     img = Image.new("L", (W, H), WHITE)
     d = ImageDraw.Draw(img)
     cur, daily = data["current"], data["daily"]
@@ -417,9 +513,13 @@ def render(data, name, out, todos=None):
             hline(d, top + 64, dotted=True)
     hline(d, 268 + 128)
 
-    draw_todos(d, todos, now.date())
+    # bottom to top: joke box (fixed), headlines (as tall as they need), to-do gets the rest
+    blocks, news_h = news_layout(d, news)
+    news_top = FUN_TOP - news_h
+    draw_todos(d, todos, now.date(), news_top)
+    draw_news(d, blocks, news_top)
     draw_fun(d, now)
-    img.save(out)  # to-do list goes in the empty area between y=396 and y=676
+    img.save(out)
     return out
 
 
@@ -434,7 +534,7 @@ def main():
     a = p.parse_args()
     data = demo_data() if a.demo else fetch(a.lat, a.lon)
     if a.demo:
-        todos = demo_todos()
+        todos, news = demo_todos(), demo_news()
     else:
         token = os.environ.get("TODOIST_TOKEN")
         try:
@@ -442,7 +542,14 @@ def main():
         except Exception as e:  # never let a Todoist hiccup break the weather image
             print("Todoist error:", e)
             todos = None
-    print("Wrote", render(data, a.name, a.out, todos))
+        try:
+            news = fetch_news()
+        except Exception as e:  # nor a news hiccup
+            print("News error:", e)
+            news = None
+    print("Wrote", render(data, a.name, a.out, todos, news))
+    now = datetime.now(ZoneInfo(data.get("timezone", "America/New_York")))
+    write_headlines(news, os.path.join(os.path.dirname(os.path.abspath(a.out)), "headlines.txt"), now)
 
 
 if __name__ == "__main__":
