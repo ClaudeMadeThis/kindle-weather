@@ -558,8 +558,8 @@ def render(data, name, out, todos=None, news=None):
     max_w = (R - 14 - right_w) - 12 - (L + 14)
     day0 = datetime.strptime(daily["time"][0], "%Y-%m-%d")
     date_txt = f"{day0:%A, %B} {day0.day}"
-    d.text((L + 14, T + 10), date_txt, font=fit(d, date_txt, 34, max_w, "bold"), fill=BLACK)
-    d.text((L + 14, T + 56), name, font=fit(d, name, 18, max_w), fill=BLACK)
+    d.text((L + 14, T + 10), date_txt, font=fit(d, date_txt, 31, max_w, "bold"), fill=BLACK)
+    d.text((L + 14, T + 54), name, font=fit(d, name, 16, max_w), fill=BLACK)
     d.text((R - 14, T + 22), "Updated", font=font(14, "italic"), fill=BLACK, anchor="rm")
     d.text((R - 14, T + 52), stamp_txt, font=font(28, "bold"), fill=BLACK, anchor="rm")
     hline(d, 108)
