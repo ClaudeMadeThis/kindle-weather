@@ -28,7 +28,7 @@ jobs:
           TODOIST_TOKEN: ${{ secrets.TODOIST_TOKEN }}
         run: |
           mkdir site
-          python render_weather.py --lat 39.98 --lon -75.14 --name Home --out site/weather.png
+          python render_weather.py --lat 40.84 --lon -74.58 --name Home --out site/weather.png
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site
