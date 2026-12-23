@@ -550,15 +550,18 @@ def render(data, name, out, todos=None, news=None):
     d.rectangle([L, T, R, B], outline=BLACK, width=2)
 
     # header
-    d.text((L + 14, T + 10), name, font=font(34, "bold"), fill=BLACK)
-    day0 = datetime.strptime(daily["time"][0], "%Y-%m-%d")
-    d.text((L + 14, T + 56), f"{day0:%A, %B} {day0.day}", font=font(18), fill=BLACK)
     now = datetime.now(ZoneInfo(data.get("timezone", "America/New_York")))
     stamp = round15(now)
+    stamp_txt = f"{stamp.hour % 12 or 12}:{stamp:%M}{'am' if stamp.hour < 12 else 'pm'}"
+    # date big on top, place name underneath; both stay clear of the "Updated" block on the right
+    right_w = max(d.textlength(stamp_txt, font=font(28, "bold")), d.textlength("Updated", font=font(14, "italic")))
+    max_w = (R - 14 - right_w) - 12 - (L + 14)
+    day0 = datetime.strptime(daily["time"][0], "%Y-%m-%d")
+    date_txt = f"{day0:%A, %B} {day0.day}"
+    d.text((L + 14, T + 10), date_txt, font=fit(d, date_txt, 34, max_w, "bold"), fill=BLACK)
+    d.text((L + 14, T + 56), name, font=fit(d, name, 18, max_w), fill=BLACK)
     d.text((R - 14, T + 22), "Updated", font=font(14, "italic"), fill=BLACK, anchor="rm")
-    d.text((R - 14, T + 52),
-           f"{stamp.hour % 12 or 12}:{stamp:%M}{'am' if stamp.hour < 12 else 'pm'}",
-           font=font(28, "bold"), fill=BLACK, anchor="rm")
+    d.text((R - 14, T + 52), stamp_txt, font=font(28, "bold"), fill=BLACK, anchor="rm")
     hline(d, 108)
 
     # current conditions (y 108-268)
